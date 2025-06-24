@@ -1,5 +1,5 @@
 # Wirespeed-Forwarder.ps1
-# Purpose: Forward Windows Event Log events to an upstream server with performance monitoring and reliability.
+# Purpose: Forward Windows Event Log events to an upstream server with reliability.
 # Minimum supported version: Windows Server 2016 with PowerShell 5.1
 
 param (
@@ -57,7 +57,6 @@ $logPath = Join-Path $installDir "forwarder.log"
 $maxLogSize = 10MB
 $stateFile = Join-Path $installDir "last_event_time.txt"
 $lockFile = Join-Path $installDir "forwarder.lock"
-$perfFile = Join-Path $installDir "perf.json"
 $registrationStateFile = Join-Path $installDir "registration.txt"
 $chunkSize = 500
 $maxBatchSize = 50000
@@ -557,7 +556,6 @@ if (-not $Install) {
 
         # Normal or load test mode
         $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        $postTimes = @()
 
         # Handle lock file with 10-second retry
         $waitTime = 0
@@ -580,31 +578,6 @@ if (-not $Install) {
             exit
         }
         New-Item $lockFile -ItemType File | Out-Null
-
-        # Load performance data as ArrayList
-        $perfData = New-Object System.Collections.ArrayList
-        if (Test-Path $perfFile) {
-            try {
-                $jsonContent = Get-Content $perfFile -Raw
-                if (-not $jsonContent.Trim()) {
-                    Write-Log "perfFile is empty. Initializing empty ArrayList." "WARNING"
-                    New-Object System.Collections.ArrayList
-                } else {
-                    $jsonData = $jsonContent | ConvertFrom-Json -ErrorAction Stop
-                    if ($jsonData) {
-                        $items = if ($jsonData -is [System.Array]) { $jsonData } else { @($jsonData) }
-                        foreach ($item in $items) {
-                            $null = $perfData.Add($item)
-                        }
-                    }
-                }
-            } catch {
-                Write-Log "Failed to parse $($perfFile): $($_.Exception)." "ERROR"
-            }
-        } else {
-            Write-Log "No perfFile found at $($perfFile). Initialized empty ArrayList." "DEBUG"
-        }
-        $avgRuntime = if ($perfData.Count -gt 0) { [math]::Round(($perfData | Measure-Object -Property RuntimeSeconds -Average).Average, 2) } else { 0 }
 
         # Get system information
         $hostname = [System.Net.Dns]::GetHostName()
@@ -666,9 +639,6 @@ if (-not $Install) {
             }
             if ($partialEvents.Count -ge $chunkSize -or $event -eq $events[-1]) {
                 $partialEventsArray = @($partialEvents)
-                $cpu = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name = '_Total'").PercentProcessorTime
-                $mem = Get-CimInstance Win32_OperatingSystem
-                $memoryUtilization = [math]::Round((($mem.TotalVisibleMemorySize - $mem.FreePhysicalMemory) / $mem.TotalVisibleMemorySize) * 100, 2)
                 $collectedAt = (Get-Date).ToUniversalTime()
                 $ingestionDelay = [math]::Round(($collectedAt - $lastTime).TotalSeconds, 2)
 
@@ -686,16 +656,6 @@ if (-not $Install) {
                         Size = $batchSize
                         Index = $chunkIndex
                         Count = $partialEventsArray.Count
-                        Stopwatch = [math]::Round($stopwatch.Elapsed.TotalSeconds, 3)
-                        EventsPerSecond = [math]::Round($partialEventsArray.Count / $stopwatch.Elapsed.TotalSeconds, 2)
-                        AvgServerResponse = [math]::Round(($postTimes | Measure-Object -Average).Average, 3)
-                        AvgRuntime = $avgRuntime
-                        CPU = $cpu
-                        Memory = [PSCustomObject]@{
-                            Utilization = $memoryUtilization
-                            Total = $mem.TotalVisibleMemorySize * 1024
-                            Free = $mem.FreePhysicalMemory * 1024
-                        }
                     }
                 }
 
@@ -716,9 +676,7 @@ if (-not $Install) {
                         break
                     }
                     try {
-                        $postStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
                         $response = Invoke-WebRequest -Uri $UpstreamUrl -Method Post -Body $json -ContentType "application/json" -ErrorAction Stop -UseBasicParsing
-                        $postTimes += $postStopwatch.Elapsed.TotalSeconds
                         $success = $true
                         if (-not $loadtest) {
                             $partialEventsArray[-1].TimeCreated | Out-File $stateFile
@@ -739,44 +697,6 @@ if (-not $Install) {
                 [System.GC]::Collect()
                 $chunkIndex += $partialEventsArray.Count
             }
-        }
-
-        # Update performance data
-        $newEntry = [PSCustomObject]@{
-            Timestamp = (Get-Date).ToUniversalTime().ToString("o")
-            BatchSize = $batchSize
-            ProcessingTimeSeconds = $stopwatch.Elapsed.TotalSeconds
-            RuntimeSeconds = $stopwatch.Elapsed.TotalSeconds
-            EventsPerSecond = [math]::Round($batchSize / $stopwatch.Elapsed.TotalSeconds, 2)
-            AvgServerResponse = [math]::Round(($postTimes | Measure-Object -Average).Average, 3)
-            AvgRuntime = $avgRuntime
-        }
-        if ($perfData -isnot [System.Collections.ArrayList]) {
-            Write-Log "perfData is not an ArrayList (Type: $($perfData.GetType().FullName)). Reinitializing." "ERROR"
-            $perfData = New-Object System.Collections.ArrayList
-        }
-        $perfData.Add([PSCustomObject]@{
-            Timestamp = (Get-Date).ToUniversalTime().ToString("o")
-            BatchSize = $batchSize
-            ProcessingTimeSeconds = $stopwatch.Elapsed.TotalSeconds
-            RuntimeSeconds = $stopwatch.Elapsed.TotalSeconds
-            EventsPerSecond = [math]::Round($batchSize / $stopwatch.Elapsed.TotalSeconds, 2)
-            AvgServerResponse = [math]::Round(($postTimes | Measure-Object -Average).Average, 3)
-            AvgRuntime = $avgRuntime
-        })
-        # Trim to last 30 entries, keeping as ArrayList
-        $trimmedList = New-Object System.Collections.ArrayList
-        $lastEntries = if ($perfData.Count -gt 30) { $perfData.GetRange($perfData.Count - 30, 30) } else { $perfData }
-        foreach ($entry in $lastEntries) {
-            $trimmedList.Add($entry)
-        }
-        $perfData = $trimmedList
-        # Ensure perfData is saved as a JSON array
-        $perfDataJson = @($perfData) | ConvertTo-Json -Depth 4
-        $perfDataJson | Set-Content $perfFile
-
-        if ($loadtest) {
-            Write-Output ($wirespeed | ConvertTo-Json -Depth 4)
         }
     } catch {
         $errorEvent = [PSCustomObject]@{
