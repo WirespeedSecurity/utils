@@ -4,6 +4,32 @@
 
 $scriptVersion = "1.0.0"
 
+#Vars
+$installDir = "$env:ProgramFiles\Wirespeed"
+$logPath = Join-Path $installDir "collector.log"
+$maxLogSize = 10MB
+
+# Logging function with rotation
+function Write-Log {
+    param (
+        [string]$Message,
+        [string]$Level = "INFO"
+    )
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $logEntry = "[$timestamp] [$Level] $Message"
+    
+    if (Test-Path $logPath) {
+        $logSize = (Get-Item $logPath).Length
+        if ($logSize -ge $maxLogSize) {
+            if (Test-Path "$installDir\collector.log.bak") {
+                Remove-Item -Path "$installDir\collector.log.bak" -Force
+            }
+            Rename-Item -Path $logPath -NewName "collector.log.bak" -Force
+        }
+    }
+    Add-Content -Path $logPath -Value $logEntry -ErrorAction SilentlyContinue
+}
+
 # Check for admin privileges
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Log "This script must be run as an administrator. Exiting." "ERROR"
@@ -107,24 +133,6 @@ try {
     }
     Remove-Item $tempFile
     Write-Log "WEF subscription '$subscriptionName' created."
-    
-    $taskName = "Wirespeed-Forwarder"
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    if ($task) {
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
-        Write-Log "Existing scheduled task '$taskName' deleted."
-    }
-
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 9999)
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description "Forwards WEC events to upstream server" -ErrorAction Stop
-    Write-Log "Scheduled task '$taskName' created to run every minute as SYSTEM."
-    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
-    Write-Log "Scheduled task '$taskName' started."
-
-    Write-Log "Installation completed successfully."
     exit 0
 } catch {
     Write-Log "ERROR: $($_.Exception.Message)`nStack Trace: $($_.ScriptStackTrace)" "ERROR"
